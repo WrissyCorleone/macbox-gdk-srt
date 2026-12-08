@@ -66,28 +66,42 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        let used = &t.used;
-        if used.is_empty() {
+        let has_host_access = t.host.heap
+            || t.host.heap_writes
+            || t.host.memory
+            || t.host.memory_writes
+            || t.host.view_marks
+            || !t.host.root_uavs.is_empty()
+            || !t.host.root_srvs.is_empty();
+        if t.used.is_empty() && !has_host_access {
             return Self::CONSERVATIVE;
         }
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
-            unbounded_buf_read: t.host.memory,
-            unbounded_buf_write: t.host.memory_writes,
+            unbounded_buf_read: false,
+            unbounded_buf_write: false,
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
-        if t.host.memory {
-            out.read_mask |= 1;
+        if t.host.heap_writes {
+            let wm = t.host.heap_write_mask();
+            out.uav_write_mask |= wm;
+            out.read_mask |= wm;
+            if wm & 1 != 0 {
+                out.unbounded_buf_write = true;
+                out.unbounded_buf_read = true;
+            }
+            if wm & 2 != 0 {
+                out.unbounded_tex_write = true;
+                out.unbounded_tex_read = true;
+            }
         }
-        if t.host.memory_writes {
-            out.uav_write_mask |= 1;
-        }
-        for u in used {
+        let mut has_root_uav_desc = false;
+        let mut has_root_srv_desc = false;
+        for u in &t.used {
             if u.root == RootType::ResourceHeap {
                 let rm = t.host.heap_read_mask();
-                let wm = t.host.heap_write_mask();
                 out.read_mask |= rm;
                 if rm & 1 != 0 {
                     out.unbounded_buf_read = true;
@@ -95,21 +109,19 @@ impl ComputeAccess {
                 if rm & 2 != 0 {
                     out.unbounded_tex_read = true;
                 }
-                if wm != 0 {
-                    out.uav_write_mask |= wm;
-                    if wm & 1 != 0 {
-                        out.unbounded_buf_write = true;
-                    }
-                    if wm & 2 != 0 {
-                        out.unbounded_tex_write = true;
-                    }
-                }
                 continue;
             }
             if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
                 continue;
             }
             let is_uav = matches!(u.kind, ResourceType::Uav);
+            if matches!(u.root, RootType::Descriptor) {
+                if is_uav {
+                    has_root_uav_desc = true;
+                } else if matches!(u.kind, ResourceType::Srv) {
+                    has_root_srv_desc = true;
+                }
+            }
             let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
             let is_tex = u.dwords == 8;
             let dynamic = u.stride != 0;
@@ -136,6 +148,40 @@ impl ComputeAccess {
                         out.unbounded_tex_write = true;
                     }
                 }
+            }
+        }
+        if t.host.heap {
+            let rm = t.host.heap_read_mask();
+            out.read_mask |= rm;
+            if rm & 1 != 0 {
+                out.unbounded_buf_read = true;
+            }
+            if rm & 2 != 0 {
+                out.unbounded_tex_read = true;
+            }
+        }
+        if t.host.memory {
+            out.read_mask |= 1;
+            out.unbounded_buf_read = true;
+        }
+        if t.host.memory_writes || t.host.view_marks {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            out.unbounded_buf_read = true;
+            out.unbounded_buf_write = true;
+        }
+        if !t.host.root_uavs.is_empty() {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            if !has_root_uav_desc {
+                out.unbounded_buf_read = true;
+                out.unbounded_buf_write = true;
+            }
+        }
+        if !t.host.root_srvs.is_empty() {
+            out.read_mask |= 1;
+            if !has_root_srv_desc {
+                out.unbounded_buf_read = true;
             }
         }
         out
@@ -173,7 +219,7 @@ pub(crate) struct MetalPipeline {
     pub(crate) static_samplers: Vec<u64>,
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
-    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
@@ -192,8 +238,8 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        let src = self.rect_gs_src.as_deref()?;
         *self.rect_gs.get_or_init(|| {
+            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
             let m = crate::metal::metal()?;
             let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
             let p = m
@@ -498,7 +544,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                    rect_gs_src: None,
+                    rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
@@ -588,7 +634,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
-            rect_gs_src,
+            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
         }))
     }

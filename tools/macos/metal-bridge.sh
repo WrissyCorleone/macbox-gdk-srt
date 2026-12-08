@@ -24,7 +24,7 @@ so_tmp="$so.tmp.$$"
 dll_tmp="$dll.tmp.$$"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -129,10 +129,16 @@ static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, a
 static _Atomic u64 archive_hits, archive_misses;
 static _Atomic int hud_compiles_active;
 static _Atomic u64 hud_last_compile_ns;
+static _Atomic u64 hud_waiting_pipelines;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
 static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_failures;
+static _Atomic u64 archive_dropped;
+typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
+static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
+static _Atomic int archive_kind_off[ARCHIVE_KINDS];
+static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
@@ -283,6 +289,105 @@ static void ensure_write_archive_on_queue(int kind)
     }
 }
 
+static id<MTLBinaryArchive> archive_rebuilt(int kind, NSArray<archive_add_block> *adds)
+{
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    NSError *err = nil;
+    id<MTLBinaryArchive> a = nil;
+    if (file_size_bytes(write_archive_path[kind]) > 0) {
+        bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) {
+        bd.url = nil;
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) return nil;
+    for (archive_add_block add in adds) add(a, write_archive_path[kind]);
+    return a;
+}
+
+static const NSUInteger ARCHIVE_RESCUE_MAX = 256;
+
+static void archive_sort(int kind, NSArray<archive_add_block> *adds, NSMutableArray<archive_add_block> *good,
+                         NSMutableArray<archive_add_block> *dropped, NSURL *tmp, int *transient)
+{
+    for (archive_add_block add in adds) {
+        if (*transient) return;
+        if (good.count + dropped.count >= ARCHIVE_RESCUE_MAX) {
+            [dropped addObject:add];
+            continue;
+        }
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLBinaryArchive> alone = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            if (!alone) {
+                [dropped addObject:add];
+                continue;
+            }
+            add(alone, write_archive_path[kind]);
+            err = nil;
+            if ([alone serializeToURL:tmp error:&err]) {
+                [good addObject:add];
+            } else if (is_transient_compiler_error(err)) {
+                *transient = 1;
+            } else {
+                [dropped addObject:add];
+            }
+        }
+    }
+}
+
+static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
+{
+    NSArray<archive_add_block> *adds = [archive_unsaved[kind] copy];
+    if (adds.count == 0) return 0;
+    NSMutableArray<archive_add_block> *good = [NSMutableArray new];
+    NSMutableArray<archive_add_block> *dropped = [NSMutableArray new];
+    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
+    archive_sort(kind, adds, good, dropped, tmp_url, transient);
+    unlink(tmp.UTF8String);
+    if (*transient) return 0;
+    if (good.count == 0 && adds.count >= ARCHIVE_GIVE_UP_AT) {
+        atomic_store(&archive_kind_off[kind], 1);
+        atomic_fetch_add(&archive_dropped, dropped.count);
+        [archive_unsaved[kind] removeAllObjects];
+        fprintf(stderr, "macbox_metal: binary archive %s: none of %lu new pipelines serializes; no more of this kind are saved this session\n",
+                write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)adds.count);
+        return 0;
+    }
+    id<MTLBinaryArchive> rebuilt = archive_rebuilt(kind, good);
+    NSError *err = nil;
+    if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
+        archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    write_archive[kind] = rebuilt;
+    [archive_unsaved[kind] removeAllObjects];
+    atomic_fetch_add(&archive_dropped, dropped.count);
+    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
+            write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
+            (unsigned long)adds.count, (unsigned long)dropped.count);
+    return 1;
+}
+
+static void archive_roll_on_queue(int kind)
+{
+    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
+        write_shard_idx[kind]++;
+        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        NSError *err = nil;
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
+    }
+}
+
 static void save_archive_kind_on_queue(int kind)
 {
     if (!write_archive[kind] || !write_archive_path[kind]) return;
@@ -298,12 +403,19 @@ static void save_archive_kind_on_queue(int kind)
     if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
-        if (is_transient_compiler_error(err)) {
+        int transient = is_transient_compiler_error(err);
+        if (!transient && archive_rescue_on_queue(kind, tmp, &transient)) {
+            atomic_fetch_add(&archive_shards_written, 1);
+            archive_roll_on_queue(kind);
+            return;
+        }
+        if (transient) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
             // Reset a poisoned write archive so future pipelines still serialize cleanly.
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
+            [archive_unsaved[kind] removeAllObjects];
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
                 write_shard_idx[kind]++;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
@@ -317,13 +429,8 @@ static void save_archive_kind_on_queue(int kind)
         return;
     }
     atomic_fetch_add(&archive_shards_written, 1);
-    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
-        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
-    }
+    [archive_unsaved[kind] removeAllObjects];
+    archive_roll_on_queue(kind);
 }
 
 static void save_archive_on_queue(void)
@@ -360,7 +467,7 @@ static int archive_write_enabled(void)
 
 static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled() || atomic_load(&archive_kind_off[kind])) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
         atomic_fetch_sub(&archive_pending, 1);
         return;
@@ -370,6 +477,8 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
             ensure_write_archive_on_queue(kind);
             if (write_archive[kind]) {
                 add_fn(write_archive[kind], write_archive_path[kind]);
+                if (!archive_unsaved[kind]) archive_unsaved[kind] = [NSMutableArray new];
+                [archive_unsaved[kind] addObject:[add_fn copy]];
                 mark_archive_dirty_on_queue(kind);
             }
         }
@@ -608,7 +717,7 @@ static void stats_maybe_report_locked(void)
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -631,7 +740,8 @@ static void stats_maybe_report_locked(void)
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
-            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
+            atomic_load(&archive_dropped));
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -1637,11 +1747,18 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->count1 = len1;
 
     u64 last_c = atomic_load(&hud_last_compile_ns);
-    int compiling = (atomic_load(&hud_compiles_active) > 0)
+    u64 waiting = atomic_load(&hud_waiting_pipelines);
+    int compiling = (waiting > 0)
+        || (atomic_load(&hud_compiles_active) > 0)
         || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
     uint32_t len2 = 0;
     if (compiling) {
-        const char *row2 = "Compiling Textures";
+        char row2[32];
+        if (waiting > 0) {
+            snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
+        } else {
+            snprintf(row2, sizeof(row2), "Compiling");
+        }
         len2 = (uint32_t)strlen(row2);
         if (len2 > 32) len2 = 32;
         for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
@@ -1730,6 +1847,7 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic int fg_inflight_drawables;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -1953,11 +2071,14 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        u64 waiting = a->refit >> 1;
+        atomic_store(&hud_waiting_pipelines, waiting);
+        if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                       && atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire) <= 1);
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2166,7 +2287,9 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
@@ -2271,7 +2394,9 @@ static NTSTATUS present(void *p)
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
+        atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
@@ -2687,7 +2812,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+                    if (ir_cache_dir && ir_cache.count >= 512) {
+                        NSArray *keys = [ir_cache allKeys];
+                        NSUInteger drop = keys.count / 2;
+                        for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+                    }
                     ir_cache[key] = @[library, entry, reflected ?: @""];
                     os_unfair_lock_unlock(&ir_cache_lock);
                 }
@@ -2772,7 +2901,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+        if (ir_cache_dir && ir_cache.count >= 512) {
+            NSArray *keys = [ir_cache allKeys];
+            NSUInteger drop = keys.count / 2;
+            for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+        }
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path) {
@@ -2785,7 +2918,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             [out_blob appendData:j_data];
             [out_blob appendData:bytes];
             NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", file_path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
-            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:YES]) {
+            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:NO]) {
                 rename(tmp.UTF8String, file_path.UTF8String);
             } else {
                 unlink(tmp.UTF8String);
@@ -3341,7 +3474,7 @@ static const char *CLAMP_SOURCE =
     "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
-    "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "        g = uint3(min(g.x, 65535u), 1u, 1u);\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
@@ -6994,7 +7127,7 @@ static NTSTATUS rt_prebuild(void *p)
         } else {
             MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
             inst_desc.instanceCount = (NSUInteger)a->count;
-            if (a->flags & 2) inst_desc.usage = MTLAccelerationStructureUsageRefit;
+            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7034,7 +7167,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
+            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7226,6 +7359,7 @@ struct watch_op_args {
     u64 ring_ptr;   // out (op=0)
     u64 tail_ptr;   // out (op=0)
     u64 faults_ptr; // out (op=0)
+    u64 l1_ptr;     // out (op=0)
     u64 ok;         // out
 };
 
@@ -7259,6 +7393,7 @@ static NTSTATUS watch_op(void *p)
         a->ring_ptr = (u64)(uintptr_t)watch_dirty_ring;
         a->tail_ptr = (u64)(uintptr_t)&watch_dirty_tail;
         a->faults_ptr = (u64)(uintptr_t)&watch_unix_faults;
+        a->l1_ptr = (u64)(uintptr_t)watch_l1;
         a->ok = 1;
         return 0;
     }

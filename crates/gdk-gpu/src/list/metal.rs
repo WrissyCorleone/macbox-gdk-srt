@@ -359,6 +359,9 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// Texture handles discarded via `DiscardResource(res, NULL)` whose next render-pass
+    /// attachment load can safely use `MTLLoadActionDontCare`.
+    discarded: Vec<Handle>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -368,6 +371,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// True when a barrier that may synchronize indirect argument buffers
+    /// (without `BARRIER_NO_INDIRECT_BIT`) was emitted inside the open pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -375,6 +381,7 @@ pub(crate) struct Recording {
     cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
+    wave_plan: bool,
     wave: ComputeWave,
 }
 
@@ -767,6 +774,7 @@ fn new_recording() -> Recording {
     Recording {
         blend: [1.0; 4],
         caches: Some(RecordingCaches::new()),
+        wave_plan: wave_plan_enabled(),
         ..Default::default()
     }
 }
@@ -901,6 +909,16 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -1167,6 +1185,9 @@ impl Recording {
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+        if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
+            self.pass_saw_ind_barrier = true;
+        }
         if !res.is_empty() && res.len() <= 8 {
             let mut handles = [0u64; 8];
             for (i, &(h, _)) in res.iter().enumerate() {
@@ -1243,6 +1264,12 @@ impl Recording {
                     continue;
                 }
                 let is_uav = matches!(u.kind, ResourceType::Uav);
+                let mark_unk = |acc: &mut DispatchAccess, is_uav: bool, is_tex: bool| match (is_uav, is_tex) {
+                    (true, true) => acc.unk_tex_w = true,
+                    (true, false) => acc.unk_buf_w = true,
+                    (false, true) => acc.unk_tex_r = true,
+                    (false, false) => acc.unk_buf_r = true,
+                };
                 match u.root {
                     RootType::ResourceHeap => {
                         let rm = translated.host.heap_read_mask();
@@ -1290,11 +1317,11 @@ impl Recording {
                                 } else {
                                     acc.buf_reads.push(range);
                                 }
-                            } else if is_uav {
-                                acc.unk_buf_w = true;
                             } else {
-                                acc.unk_buf_r = true;
+                                mark_unk(&mut acc, is_uav, false);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, false);
                         }
                     }
                     RootType::Table if u.stride == 0 => {
@@ -1316,6 +1343,7 @@ impl Recording {
                                 found
                             }
                         };
+                        let is_tex = u.dwords == 8;
                         if let Some((handle, start, end, step, twin)) = resolved {
                             let at = handle + u64::from(u.table_offset_dwords) * 4;
                             if at >= start && at < end {
@@ -1341,20 +1369,14 @@ impl Recording {
                                     } else {
                                         acc.tex_reads.push(tex);
                                     }
-                                } else if is_uav {
-                                    if u.dwords == 8 {
-                                        acc.unk_tex_w = true;
-                                    } else {
-                                        acc.unk_buf_w = true;
-                                    }
+                                } else {
+                                    mark_unk(&mut acc, is_uav, is_tex);
                                 }
-                            }
-                        } else if is_uav {
-                            if u.dwords == 8 {
-                                acc.unk_tex_w = true;
                             } else {
-                                acc.unk_buf_w = true;
+                                mark_unk(&mut acc, is_uav, is_tex);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, is_tex);
                         }
                     }
                     _ => {}
@@ -1381,7 +1403,7 @@ impl Recording {
         if ca.uav_write_mask & 2 != 0 {
             hflags |= crate::metal::Stream::DISPATCH_WRITE_TEX_BIT;
         }
-        if !wave_plan_enabled() {
+        if !self.wave_plan {
             return hflags;
         }
         self.collect_compute_access(p, indirect_bufs);
@@ -1463,17 +1485,16 @@ impl Recording {
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
+        self.discarded.clear();
         self.end_pass();
         self.flush_compute_wave();
         if !self.texback_targets.is_empty() {
-            self.current.stream.barrier();
             for target in self.texback_targets.drain(..) {
                 if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
                     self.current.texbacks.push(back);
                     self.current.keep.push(tex);
                 }
             }
-            self.current.stream.barrier();
         }
         if let Some(c) = self.caches.as_mut() {
             c.clear();
@@ -1999,10 +2020,13 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
+        let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
+            if !writes {
+                a.store = 1;
+            }
             (a, t, view_format, stencil)
         });
         if layers == u32::MAX || layers == 0 {
@@ -2039,6 +2063,10 @@ impl Recording {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
                         cval = c.color;
+                        self.discarded.retain(|&h| h != orig_tex);
+                    } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                        self.discarded.swap_remove(dpos);
+                        a.load = 2;
                     }
                     if layers > 1 && a.slice > 0
                         && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2076,6 +2104,11 @@ impl Recording {
                     s_load = 1;
                     sval = c.sval;
                 }
+                self.discarded.retain(|&h| h != orig_tex);
+            } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                self.discarded.swap_remove(dpos);
+                d_load = 2;
+                s_load = 2;
             }
             if layers > 1 && a.slice > 0
                 && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2425,6 +2458,22 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     crate::object::S_OK
 }
 
+/// Records a whole-resource `DiscardResource(resource, NULL)` hint so the next
+/// render pass binding this texture can use `MTLLoadActionDontCare`.
+pub(crate) fn discard_resource(this: This, resource: This) {
+    let Some(t) = crate::metal::texture::texture(resource) else {
+        return;
+    };
+    with_state(this, |r| {
+        if !r.open_pass_uses_handle(t.handle) {
+            r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
+            if !r.discarded.contains(&t.handle) {
+                r.discarded.push(t.handle);
+            }
+        }
+    });
+}
+
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
@@ -2439,6 +2488,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             arg_buf,
             stage_args,
             blend: [1.0; 4],
+            wave_plan: wave_plan_enabled(),
             ..Default::default()
         };
     });
@@ -2927,6 +2977,17 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+#[inline]
+fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
+    const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+    let touches_compute =
+        before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0;
+    let has_write =
+        before == 0 || after == 0 || (before & WRITE_STATES) != 0 || (after & WRITE_STATES) != 0;
+    touches_compute && has_write
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
@@ -2987,7 +3048,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             need_barrier = true;
-            if before == 0 || after == 0 || (before & UAV) != 0 || (after & UAV) != 0 {
+            if transition_needs_compute_barrier(before, after) {
                 needs_compute_barrier = true;
             }
             if before == 0 || after == 0 || ((before & RENDER_STATES) != 0 && (after & RENDER_STATES) != 0) {
@@ -3147,7 +3208,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     res_handles.clear();
                 }
             }
-            if wave_plan_enabled() && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if !global_barrier && all_textures {
                         2u8
@@ -3237,7 +3298,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
-    const SYNC_COMPUTE: u32 = 0x1 | 0x80 | 0x100 | 0x800 | 0x2000 | 0x4000;
+    const SYNC_COMPUTE: u32 =
+        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
     const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
@@ -3409,7 +3471,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
             }
-            if wave_plan_enabled() && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
                     r.wave.pending_barrier_scope |= scope;
@@ -3419,7 +3481,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             } else {
                 r.flush_compute_wave();
-                r.current.stream.barrier_scoped(flags);
+                r.emit_barrier_with_res(flags, &[]);
             }
         }
         if !syncs.is_empty() {
@@ -3450,7 +3512,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let type_off = match view_format {
+                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                _ => 0,
+            };
+            // An integer clear a load action's colour cannot carry exactly
+            // (R32_UINT cleared to +inf, which D3D saturates to all
+            // ones) is written as integers instead.
+            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                let rects: &[super::Rect] = if full_clear {
+                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
+                } else {
+                    rects
+                };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3466,15 +3546,6 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::TWO_ARRAY => 4,
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
-                    };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
                     };
                     let vals = match type_off {
                         1 => colour.map(|c| c as u32),
@@ -3727,6 +3798,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
