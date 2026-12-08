@@ -17,7 +17,7 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 
 ```bash
 git clone https://github.com/srt54558/macbox-gdk.git
-cd macbox-gdk
+cd macbox-gdk-srt
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
 
